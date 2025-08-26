@@ -2,18 +2,46 @@ import dotenv from "dotenv";
 import OpenAI from "openai";
 
 // dotenv is loaded in server.js, no need to load it again here.
+dotenv.config({ override: true });
 
-dotenv.config({ override: true }); // Load environment variables from .env file
+// --- Azure OpenAI configuration ---
+const AZURE_OPENAI_API_KEY = process.env.AZURE_OPENAI_API_KEY;
+const AZURE_OPENAI_ENDPOINT = process.env.AZURE_OPENAI_ENDPOINT; // e.g. https://my-resource.openai.azure.com
+const AZURE_OPENAI_API_VERSION =
+  process.env.AZURE_OPENAI_API_VERSION || "2024-05-01-preview";
 
-const openai = new OpenAI({
-  baseURL: "https://openrouter.ai/api/v1",
-  apiKey: process.env.OPENROUTER_API_KEY || "mock-api-key",
-});
+// Deployment names you created in Azure for each target model
+const AZURE_OPENAI_GPT41_DEPLOYMENT =
+  process.env.AZURE_OPENAI_GPT41_DEPLOYMENT || "gpt-41";
+const AZURE_OPENAI_O3_DEPLOYMENT =
+  process.env.AZURE_OPENAI_O3_DEPLOYMENT || "o3";
+
+function createAzureClientForDeployment(deploymentName) {
+  if (!AZURE_OPENAI_API_KEY || !AZURE_OPENAI_ENDPOINT) {
+    throw new Error(
+      "Azure OpenAI is not configured. Set AZURE_OPENAI_API_KEY and AZURE_OPENAI_ENDPOINT."
+    );
+  }
+  return new OpenAI({
+    apiKey: AZURE_OPENAI_API_KEY,
+    baseURL: `${AZURE_OPENAI_ENDPOINT}/openai/deployments/${deploymentName}`,
+    defaultQuery: { "api-version": AZURE_OPENAI_API_VERSION },
+    defaultHeaders: { "api-key": AZURE_OPENAI_API_KEY },
+  });
+}
+
+// Instantiate clients for the two mapped targets
+const azureClientGpt41 = createAzureClientForDeployment(
+  AZURE_OPENAI_GPT41_DEPLOYMENT
+);
+const azureClientO3 = createAzureClientForDeployment(
+  AZURE_OPENAI_O3_DEPLOYMENT
+);
 /**
  * Call an LLM model via OpenRouter API
  * @param {Array} messages - Array of message objects with role and content properties
  * @param {boolean} jsonOutput - Whether to request JSON output from the LLM
- * @param {string} model - The model ID to use (defaults to google/gemini-2.5-flash)
+ * @param {string} model - Original model hint (gemini names will be mapped)
  * @returns {string|Object} - Returns parsed JSON object if jsonOutput=true, otherwise string content
  */
 async function callLLM(
@@ -21,8 +49,12 @@ async function callLLM(
   jsonOutput = false,
   model = "google/gemini-2.5-flash"
 ) {
+  // Map incoming model hint to Azure deployment target
+  const lower = String(model || "").toLowerCase();
+  const target = lower.includes("gemini-2.5-pro") ? "o3" : "gpt41"; // default: flash -> gpt-4.1
+
+  // Azure Chat Completions expects deployment via baseURL; do not send `model` in body
   const options = {
-    model: model, // Default to gemini-2.5-flash, but allow override
     messages: messages,
   };
   if (jsonOutput) {
@@ -34,10 +66,14 @@ async function callLLM(
     }
   }
 
-  console.log("Calling LLM with options:", JSON.stringify(options, null, 2)); // Log request details
+  console.log(
+    `Calling Azure OpenAI (${target}) with options:`,
+    JSON.stringify(options, null, 2)
+  );
 
   try {
-    const completion = await openai.chat.completions.create(options);
+    const client = target === "o3" ? azureClientO3 : azureClientGpt41;
+    const completion = await client.chat.completions.create(options);
     console.log("LLM Response:", JSON.stringify(completion, null, 2)); // Log full response
     const content = completion.choices[0].message?.content;
 
@@ -77,7 +113,7 @@ async function callLLM(
     }
     return content;
   } catch (error) {
-    console.error("Error calling OpenRouter:", error);
+    console.error("Error calling Azure OpenAI:", error);
     // Implement retry logic if needed
     throw error;
   }
@@ -86,12 +122,6 @@ async function callLLM(
 // Simple test function
 async function testLLM(model) {
   console.log("Testing LLM connection...");
-  if (!process.env.OPENROUTER_API_KEY) {
-    console.error(
-      "OPENROUTER_API_KEY not found in environment variables. Make sure .env is loaded correctly from the project root."
-    );
-    return;
-  }
   try {
     const response = await callLLM(
       [{ role: "user", content: "Hello!" }],
@@ -107,17 +137,10 @@ async function testLLM(model) {
   }
 }
 
-// List of available models that work well with OpenRouter
+// Mapped presets (incoming hints -> Azure targets)
 const RECOMMENDED_MODELS = {
-  "gemini-flash": "google/gemini-2.5-flash",
-  "gemini-pro": "google/gemini-2.5-pro",
-  "gemini-pro-vision": "google/gemini-pro-vision",
-  "claude-3-opus": "anthropic/claude-3-opus:20240229",
-  "claude-3-sonnet": "anthropic/claude-3-sonnet:20240229",
-  "claude-3-haiku": "anthropic/claude-3-haiku:20240307",
-  "gpt-4-turbo": "openai/gpt-4-turbo-preview",
-  "gpt-4": "openai/gpt-4",
-  "gpt-3.5-turbo": "openai/gpt-3.5-turbo",
+  "gemini-flash -> gpt-4.1": "google/gemini-2.5-flash",
+  "gemini-pro -> o3": "google/gemini-2.5-pro",
 };
 
 export { callLLM, testLLM, RECOMMENDED_MODELS };
